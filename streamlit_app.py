@@ -4,25 +4,31 @@ streamlit_app.py
 主程式（Web 介面）：以 Streamlit 打造美觀的台股財報量化分析儀表板。
 
 頁面：
-  1. 🏠 首頁         市場總覽（觀察名單漲跌、指標）+ AI 熱門推薦卡片
-  2. 📊 個股分析     輸入代號後顯示 K 線圖、量化指標、三大財報、AI 投資建議卡片
-  3. 🔍 自動選股器   多策略（價值/成長/品質/魔法公式/F-Score）篩選並以 AG Grid 顯示
+  1. 🏠 首頁           市場總覽（觀察名單漲跌、指標）+ AI 熱門推薦卡片
+  2. 📊 個股分析       輸入代號後顯示 K 線圖、量化指標、三大財報、AI 投資建議卡片
+  3. 🔍 自動選股器     多策略篩選並以 AG Grid 顯示（結果可同步至模擬帳戶）
+  4. 💼 虛擬交易帳戶   模擬下單、庫存管理、同步選股自動調倉
+  5. 📋 AI 交易診斷   已結清交易紀錄 + OpenAI 風控檢討報告
 
 技術：plotly 繪製互動圖表、streamlit-aggrid 顯示互動表格、AI 建議卡片以顏色區分多空。
-執行：在專案根目錄執行 `streamlit run streamlit_app.py`
+執行：在專案根目錄執行 `streamlit run app.py` 或 `streamlit run streamlit_app.py`
 """
 
 import streamlit as st                                    # 匯入 Streamlit 建立網頁介面
 import pandas as pd                                       # 匯入 pandas 處理表格資料
+from datetime import date                                 # 匯入 date 作為下單日期
 
 from config import settings                               # 匯入全域設定
-from data.fetcher import StockFetcher                     # 匯入資料擷取類別
+from data.fetcher import StockFetcher, chinese_name       # 匯入資料擷取與中文名稱查詢
 from data.processor import DataProcessor                  # 匯入資料處理類別
 from data.database import StockDatabase                   # 匯入資料庫類別（報表快取）
 from analysis.quant import QuantAnalyzer, FinancialMetrics  # 匯入量化分析與台股財務指標
 from analysis.screener import StockScreener               # 匯入選股篩選類別
 from analysis.valuation import ValuationModel             # 匯入估值模型類別
 from ai.analyst import AIAnalyst, get_ai_analysis, AnalysisResult  # 匯入 AI 分析相關
+from trading import PaperPortfolio                        # 匯入虛擬交易帳戶
+from trading.paper_trading import COMMISSION_RATE         # 匯入手續費率（同步下單估算用）
+from strategies import evaluate_trade_performance       # 匯入 AI 交易績效診斷
 from utils.helpers import format_percent, format_number   # 匯入格式化工具
 
 try:                                                      # 嘗試匯入 plotly（互動圖表）
@@ -101,7 +107,13 @@ REC_STYLES = {                                            # 建議 -> (主色, �
 @st.cache_resource                                        # 快取資源，避免每次互動都重建物件
 def get_components():                                     # 建立並回傳共用元件
     """建立並快取擷取器、處理器、AI 分析師與資料庫物件。"""  # 函式說明
-    return StockFetcher(), DataProcessor(), AIAnalyst(), StockDatabase()  # 回傳四個共用物件
+    return StockFetcher(), DataProcessor(), AIAnalyst(), StockDatabase()  # 回傳四個共用元件
+
+
+@st.cache_resource                                        # 快取模擬帳戶（從 JSON 還原進度）
+def get_portfolio():                                      # 建立並回傳虛擬交易帳戶
+    """建立並快取 PaperPortfolio，重啟後自動從 portfolio.json 載入。"""  # 函式說明
+    return PaperPortfolio()                               # 回傳模擬帳戶實例
 
 
 def show_table(df: pd.DataFrame, height: int = 320, key: str = None):  # 表格顯示元件
@@ -523,11 +535,213 @@ def render_screener(fetcher, db):                         # 渲染自動選股�
             cols = base + (adv if use_metrics else []) + extra  # 組合
             cols = [c for c in cols if c in result.columns]  # 過濾不存在欄位
             show_table(result[cols], height=380, key="screen_result")  # AG Grid 顯示
+            st.session_state["screener_result"] = result    # 儲存選股結果供模擬帳戶同步
             st.download_button(                            # 提供 CSV 下載
                 "下載結果 CSV",
                 result[cols].to_csv(index=False).encode("utf-8-sig"),
                 file_name="screen_result.csv", mime="text/csv",
             )
+
+
+# =====================================================================
+# 頁面四：虛擬交易帳戶
+# =====================================================================
+
+def _fetch_latest_prices(fetcher, codes, source):         # 批次取得最新收盤價
+    """為多檔股票取得最新市價，供淨值更新與下單使用。"""    # 函式說明
+    prices = {}                                           # 代號 -> 市價
+    for code in codes:                                    # 逐一擷取
+        code = str(code).strip().split(".")[0]            # 正規化代號
+        try:                                              # 保護性擷取
+            hist = fetcher.fetch_price_history(code, "5d", source=source)  # 近 5 日股價
+            if hist is not None and not hist.empty:       # 若有資料
+                prices[code] = float(hist["close"].iloc[-1])  # 取最新收盤
+                continue                                  # 下一檔
+        except Exception:                                 # 股價失敗
+            pass                                          # 改試基本面
+        fin = fetcher.fetch_financials(code)              # 退回基本面股價
+        prices[code] = float(fin.get("price") or 0)       # 記錄價格
+    return prices                                         # 回傳市價字典
+
+
+def _stock_code_options(pf):                              # 組裝下單下拉選項
+    """合併觀察名單、持股與選股結果，產生股票下拉選單。"""  # 函式說明
+    codes = set(TW_WATCHLIST.keys())                     # 觀察名單
+    codes.update(pf.holdings.keys())                      # 目前持股
+    screener = st.session_state.get("screener_result")    # 選股結果
+    if screener is not None and not screener.empty:       # 若有選股
+        codes.update(screener["code"].astype(str).tolist())  # 加入選股代號
+    return sorted(codes)                                  # 排序後回傳
+
+
+def _sync_screener_to_portfolio(pf, fetcher, source):     # 同步選股結果至模擬帳戶
+    """
+    依自動選股器結果調整部位：
+      - 賣出不再符合條件的持股
+      - 依 score 權重買入新標的（尚未持有的股票）
+    """
+    result = st.session_state.get("screener_result")      # 讀取選股結果
+    if result is None or (isinstance(result, pd.DataFrame) and result.empty):  # 無結果
+        return False, "請先在「自動選股器」執行選股並取得結果。"  # 提示
+
+    target_df = result.copy()                             # 複製避免改動原表
+    target_codes = [str(c).strip() for c in target_df["code"].tolist()]  # 目標代號
+    all_codes = list(set(target_codes + list(pf.holdings.keys())))  # 需查價代號
+    prices = _fetch_latest_prices(fetcher, all_codes, source)  # 取得市價
+    today = date.today().isoformat()                      # 今日日期
+
+    sold, bought = [], []                                 # 記錄賣出/買入摘要
+    for code in list(pf.holdings.keys()):                 # 賣出不符合條件者
+        if code not in target_codes:                      # 不在選股清單
+            shares = int(pf.holdings[code]["shares"])      # 持有股數
+            price = prices.get(code) or float(pf.holdings[code]["avg_cost"])  # 賣出價
+            if shares > 0 and price > 0:                  # 可賣出
+                pf.sell_order(code, price, shares, today)  # 全數賣出
+                sold.append(f"{code}({shares}股)")         # 記錄
+
+    new_codes = [c for c in target_codes if c not in pf.holdings]  # 新標的
+    if new_codes:                                         # 若有新標的需買入
+        if "score" in target_df.columns:                  # 依 score 權重
+            w = target_df.set_index("code").loc[new_codes, "score"].astype(float).clip(lower=0)  # 分數
+            if w.sum() <= 0:                              # 分數全為 0
+                w = pd.Series(1.0, index=new_codes)       # 改等權
+        else:                                             # 無 score 欄
+            w = pd.Series(1.0, index=new_codes)           # 等權
+        w = w / w.sum()                                   # 正規化權重
+        budget = pf.get_cash() * 0.95                     # 可用資金（留 5% 緩衝）
+
+        for code in new_codes:                            # 逐檔買入
+            price = prices.get(code, 0)                   # 市價
+            if price <= 0:                                # 無有效價格
+                continue                                  # 跳過
+            alloc = budget * float(w.get(code, 0))        # 配置金額
+            shares = int(alloc / (price * (1 + COMMISSION_RATE)))  # 估算可買股數（含手續費）
+            if shares >= 1:                               # 至少 1 股
+                try:                                      # 嘗試下單
+                    pf.buy_order(code, price, shares, today)  # 買入
+                    bought.append(f"{chinese_name(code)}({code}) x{shares}")  # 記錄
+                except ValueError:                        # 現金不足等
+                    pass                                  # 跳過該檔
+
+    msg = f"賣出：{', '.join(sold) if sold else '無'}；買入：{', '.join(bought) if bought else '無'}"  # 摘要
+    return True, msg                                      # 回傳成功與訊息
+
+
+def render_paper_trading(fetcher, source):                # 渲染虛擬交易頁
+    """虛擬交易帳戶：淨值指標、庫存表、手動下單、同步選股調倉。"""  # 函式說明
+    st.header("💼 虛擬交易帳戶")                           # 頁面標題
+    pf = get_portfolio()                                  # 取得模擬帳戶
+    codes = _stock_code_options(pf)                       # 可交易代號清單
+
+    with st.spinner("更新帳戶與市價中..."):                  # 載入動畫
+        price_codes = list(set(codes + list(pf.holdings.keys())))  # 需更新市價代號
+        prices = _fetch_latest_prices(fetcher, price_codes, source)  # 取得市價
+        valuation = pf.update_portfolio_value(prices)     # 更新淨值
+
+    m1, m2, m3 = st.columns(3)                            # 三個指標卡
+    m1.metric("總資產", format_number(valuation["total_assets"]))  # 總資產
+    m2.metric("可用現金", format_number(valuation["cash"]))        # 現金
+    m3.metric(                                            # 未實現損益
+        "未實現損益",
+        f"{valuation['unrealized_pnl_pct']:.2%}",
+        delta=format_number(valuation["unrealized_pnl"]),
+    )
+
+    st.markdown("#### 當前庫存部位")                        # 庫存標題
+    if valuation["positions"]:                            # 若有持股
+        rows = []                                         # 組裝表格列
+        for p in valuation["positions"]:                  # 逐部位
+            rows.append({                                 # 一列資料
+                "股票代號": p["stock_id"],
+                "公司名稱": chinese_name(p["stock_id"]),
+                "持有股數": p["shares"],
+                "買入均價": round(p["avg_cost"], 2),
+                "現價": round(p["current_price"], 2),
+                "當前市值": p["market_value"],
+                "報酬率(%)": round(p["unrealized_pnl_pct"] * 100, 2),
+            })
+        show_table(pd.DataFrame(rows), height=280, key="holdings_table")  # AG Grid
+    else:                                                 # 無持股
+        st.info("目前無持股。")                            # 提示
+
+    st.markdown("---")                                    # 分隔線
+    st.markdown("#### 手動模擬下單")                        # 手動下單區
+    c1, c2, c3, c4 = st.columns([2, 1, 1, 1])            # 輸入欄位
+    labels = [f"{c} {chinese_name(c)}" for c in codes]    # 下拉顯示文字
+    label_map = dict(zip(labels, codes))                  # 顯示文字 -> 代號
+    picked = c1.selectbox("股票", labels, index=0)         # 選擇股票
+    stock_id = label_map[picked]                          # 對應代號
+    side = c2.selectbox("方向", ["買入", "賣出"])          # 買賣方向
+    amount = c3.number_input("股數", min_value=1, value=1, step=1)  # 股數
+    default_price = prices.get(stock_id, 0) or 100.0      # 預設價格
+    price = c4.number_input("價格", min_value=0.01, value=float(default_price), step=0.5)  # 單價
+
+    if st.button("提交下單", type="primary"):              # 下單按鈕
+        with st.spinner("執行下單中..."):                   # 載入動畫
+            try:                                          # 嘗試下單
+                if side == "買入":                         # 買入
+                    pf.buy_order(stock_id, price, int(amount), date.today())  # 買單
+                else:                                     # 賣出
+                    pf.sell_order(stock_id, price, int(amount), date.today())  # 賣單
+                st.success(f"{side} {chinese_name(stock_id)}（{stock_id}）{amount} 股成功！")  # 成功
+                st.rerun()                                # 重新整理頁面
+            except ValueError as e:                       # 驗證失敗
+                st.error(str(e))                          # 顯示錯誤
+
+    st.markdown("---")                                    # 分隔線
+    st.markdown("#### 同步自動選股下單")                    # 同步區塊
+    st.caption("將依「自動選股器」最新結果：賣出不符合條件者，並依 score 權重買入新標的。")  # 說明
+    if st.button("同步自動選股下單", type="secondary"):     # 同步按鈕
+        with st.spinner("依選股結果同步調整部位中..."):     # 載入動畫
+            ok, msg = _sync_screener_to_portfolio(pf, fetcher, source)  # 執行同步
+            if ok:                                        # 成功
+                st.success(msg)                           # 顯示摘要
+                st.rerun()                                # 重新整理
+            else:                                         # 失敗
+                st.warning(msg)                           # 顯示警告
+
+
+# =====================================================================
+# 頁面五：AI 交易診斷報告
+# =====================================================================
+
+def render_trade_diagnosis(analyst):                      # 渲染 AI 交易診斷頁
+    """展示已結清交易紀錄，並以 OpenAI 產生 Markdown 風控檢討報告。"""  # 函式說明
+    st.header("📋 AI 交易診斷報告")                         # 頁面標題
+    pf = get_portfolio()                                  # 取得模擬帳戶
+
+    closed = [t for t in pf.get_transactions() if t.get("side") == "sell"]  # 已結清（賣出）
+    st.markdown("#### 歷史已結清交易紀錄")                  # 區塊標題
+    if closed:                                            # 若有紀錄
+        df = pd.DataFrame(closed)                          # 轉 DataFrame
+        show_cols = ["date", "stock_id", "price", "amount", "realized_pnl", "commission", "tax", "net_cash_flow"]  # 欄位
+        show_cols = [c for c in show_cols if c in df.columns]  # 過濾存在欄位
+        rename = {                                        # 中文欄名
+            "date": "日期", "stock_id": "代號", "price": "成交價",
+            "amount": "股數", "realized_pnl": "實現損益",
+            "commission": "手續費", "tax": "證交稅", "net_cash_flow": "淨現金流",
+        }
+        display = df[show_cols].rename(columns=rename)    # 重新命名
+        show_table(display, height=300, key="closed_trades")  # 顯示表格
+    else:                                                 # 無紀錄
+        st.info("尚無已結清（賣出）的交易紀錄。")             # 提示
+
+    st.markdown("---")                                    # 分隔線
+    if st.button("生成交易檢討報告", type="primary"):       # 生成報告按鈕
+        with st.spinner("AI 正在分析交易績效..."):          # 載入動畫
+            summary = pf.get_summary()                    # 帳戶摘要
+            if pf.last_valuation:                         # 附加淨值
+                summary["last_valuation"] = pf.last_valuation  # 併入
+            report = evaluate_trade_performance(           # 呼叫診斷模組
+                pf.get_transactions(),
+                summary,
+                api_key=analyst.api_key or "",             # 使用側邊欄金鑰
+            )
+            st.session_state["trade_report"] = report     # 快取報告
+
+    if st.session_state.get("trade_report"):              # 若已有報告
+        st.markdown("---")                                # 分隔線
+        st.markdown(st.session_state["trade_report"])     # 渲染 Markdown 報告
 
 
 # =====================================================================
@@ -539,7 +753,10 @@ def main():                                               # 主函式：組裝�
     fetcher, processor, analyst, db = get_components()     # 取得共用元件
 
     st.sidebar.title("📈 台股量化分析")                    # 側邊欄標題
-    page = st.sidebar.radio("功能選單", ["🏠 首頁", "📊 個股分析", "🔍 自動選股器"])  # 頁面切換
+    page = st.sidebar.radio(                              # 頁面切換（五個功能頁）
+        "功能選單",
+        ["🏠 首頁", "📊 個股分析", "🔍 自動選股器", "💼 虛擬交易帳戶", "📋 AI 交易診斷"],
+    )
     st.sidebar.markdown("---")                             # 分隔線
 
     source_label = st.sidebar.radio("股價資料來源", ["Yahoo Finance", "twstock（台股）"], index=0)  # 來源
@@ -563,8 +780,12 @@ def main():                                               # 主函式：組裝�
         render_home(fetcher, processor)                    # 渲染首頁
     elif page.endswith("個股分析"):                        # 個股分析
         render_single_stock(fetcher, processor, analyst, db, source)  # 渲染個股分析
-    else:                                                  # 自動選股器
+    elif page.endswith("自動選股器"):                      # 自動選股器
         render_screener(fetcher, db)                       # 渲染選股器
+    elif page.endswith("虛擬交易帳戶"):                    # 虛擬交易
+        render_paper_trading(fetcher, source)              # 渲染模擬帳戶
+    else:                                                  # AI 交易診斷
+        render_trade_diagnosis(analyst)                    # 渲染診斷報告
 
 
 if __name__ == "__main__":                                # 當此檔被直接執行時
